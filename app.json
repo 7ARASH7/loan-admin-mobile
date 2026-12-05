@@ -1,0 +1,1 @@
+{"expo":{"name":"پنل مدیریت وام","slug":"loan-admin-mobile","version":"1.0.0","orientation":"portrait","userInterfaceStyle":"light","android":{"package":"ir.loanadmin.mobile","permissions":["INTERNET"]},"plugins":["expo-document-picker"]}}
