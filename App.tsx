@@ -5,8 +5,6 @@ import {
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as SecureStore from 'expo-secure-store';
-import * as Print from 'expo-print';
-import * as Sharing from 'expo-sharing';
 
 I18nManager.allowRTL(true);
 I18nManager.forceRTL(true);
@@ -42,7 +40,6 @@ export default function App() {
   const [status, setStatus] = useState<Status | null>(null);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [tab, setTab] = useState<'files' | 'report'>('files');
 
   async function api(path: string, opts: any = {}, u = user, t = token) {
     let r: Response;
@@ -177,16 +174,6 @@ export default function App() {
   return (
     <SafeAreaView style={s.safe}>
       <StatusBar backgroundColor={C.primary} barStyle="light-content" />
-      <View style={{ flex: 1 }}>
-      <View style={s.tabbar}>
-        <TouchableOpacity style={s.tabBtn} onPress={() => setTab('files')} activeOpacity={0.8}>
-          <Text style={[s.tabText, tab === 'files' && s.tabActive]}>📁  فایل اکسل</Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={s.tabBtn} onPress={() => setTab('report')} activeOpacity={0.8}>
-          <Text style={[s.tabText, tab === 'report' && s.tabActive]}>🧾  گزارش ماهانه</Text>
-        </TouchableOpacity>
-      </View>
-      {tab === 'report' ? <ReportTab api={api} /> : (
       <ScrollView
         contentContainerStyle={{ paddingBottom: 30 }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} colors={[C.primary]} />}>
@@ -258,221 +245,7 @@ export default function App() {
           <Text style={s.footer}>برای بروزرسانی، صفحه را به پایین بکشید</Text>
         </View>
       </ScrollView>
-      )}
-      </View>
     </SafeAreaView>
-  );
-}
-
-const MONTHS = ['فروردین', 'اردیبهشت', 'خرداد', 'تیر', 'مرداد', 'شهریور', 'مهر', 'آبان', 'آذر', 'دی', 'بهمن', 'اسفند'];
-const enDigits = (t: string) => t
-  .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
-  .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
-const toRial = (toman: string) => Number(enDigits(toman).replace(/\D/g, '')) * 10; // ورودی تومان → ریال
-const fmt = (n: number) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-
-type RLoan = { no: string; member: string; paid: number; total: number; owed: number; installment: number; due: number };
-type RGroup = { leader: string; name: string; mobile: string; members: string[]; share: number; installments: number; total: number; loans: RLoan[] };
-type Report = {
-  year: number; month: number; fee: number; groups: RGroup[];
-  totals: { share: number; installments: number; total: number };
-  warnings: { noMobileMembers: number; conflicts: string[]; staleLoans: number };
-};
-
-const htmlEscape = (value: unknown) => String(value ?? '').replace(/[&<>"]/g, ch =>
-  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch] as string));
-
-function reportHtml(r: Report) {
-  const rows = r.groups.map((g, i) => `
-    <tr>
-      <td>${i + 1}</td>
-      <td>${htmlEscape(g.name || `گروه ${g.leader}`)}</td>
-      <td>${htmlEscape(g.members.join('، '))}</td>
-      <td>${fmt(g.share)}</td>
-      <td>${fmt(g.installments)}</td>
-      <td class="sum">${fmt(g.total)}</td>
-    </tr>`).join('');
-  return `<!doctype html>
-<html lang="fa" dir="rtl"><head><meta charset="utf-8">
-<style>
-  @page { size: A4 portrait; margin: 13mm 10mm; }
-  * { box-sizing: border-box; }
-  body { direction: rtl; font-family: Tahoma, Arial, sans-serif; color: #111; }
-  h2 { text-align: center; font-size: 18px; margin: 0 0 5px; }
-  .date { text-align: center; font-size: 13px; margin: 0 0 15px; }
-  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-  th, td { border: 1px solid #222; padding: 8px 5px; text-align: center; font-size: 11px; }
-  th { background: #f0f0f0; font-weight: bold; }
-  td:nth-child(2), td:nth-child(3) { text-align: right; }
-  .sum { font-weight: bold; }
-  tfoot td { font-weight: bold; background: #f5f5f5; }
-  .unit { text-align: left; font-size: 10px; margin-top: 7px; }
-</style></head><body>
-  <h2>گزارش ماهانه اقساط و حق عضویت</h2>
-  <p class="date">${MONTHS[r.month - 1]} ${r.year}</p>
-  <table>
-    <thead><tr>
-      <th style="width:7%">ردیف</th><th style="width:23%">نام گروه / سرگروه</th>
-      <th style="width:24%">اعضا</th><th style="width:15%">حق عضویت</th>
-      <th style="width:15%">اقساط</th><th style="width:16%">جمع کل</th>
-    </tr></thead>
-    <tbody>${rows}</tbody>
-    <tfoot><tr>
-      <td colspan="3">جمع کل</td><td>${fmt(r.totals.share)}</td>
-      <td>${fmt(r.totals.installments)}</td><td>${fmt(r.totals.total)}</td>
-    </tr></tfoot>
-  </table>
-  <p class="unit">مبالغ به ریال است.</p>
-</body></html>`;
-}
-
-function ReportTab({ api }: { api: (path: string, opts?: any) => Promise<any> }) {
-  const [rep, setRep] = useState<Report | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [editing, setEditing] = useState(false);
-  const [feeText, setFeeText] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [exporting, setExporting] = useState(false);
-
-  async function exportPdf() {
-    if (!rep) return;
-    setExporting(true);
-    try {
-      const file = await Print.printToFileAsync({ html: reportHtml(rep), base64: false });
-      const canShare = await Sharing.isAvailableAsync();
-      if (!canShare) {
-        Alert.alert('PDF آماده شد', `فایل در مسیر زیر ساخته شد:\\n${file.uri}`);
-        return;
-      }
-      await Sharing.shareAsync(file.uri, {
-        mimeType: 'application/pdf',
-        dialogTitle: `گزارش ${MONTHS[rep.month - 1]} ${rep.year}`,
-        UTI: 'com.adobe.pdf',
-      });
-    } catch (e: any) {
-      Alert.alert('خطا در ساخت PDF', e.message || 'ساخت فایل PDF انجام نشد');
-    } finally {
-      setExporting(false);
-    }
-  }
-
-  async function saveFee() {
-    const rial = toRial(feeText);
-    if (!rial) return Alert.alert('خطا', 'مبلغ حق عضویت را به تومان وارد کنید');
-    setSaving(true);
-    try {
-      await api('/api/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ membershipFee: String(rial) }),
-      });
-      setEditing(false);
-      await load(rep?.year, rep?.month);
-    } catch (e: any) { Alert.alert('خطا', e.message || 'ذخیره نشد'); }
-    setSaving(false);
-  }
-
-  const load = useCallback(async (y?: number, m?: number) => {
-    setLoading(true); setError('');
-    try { setRep(await api('/api/report' + (y && m ? `?y=${y}&m=${m}` : ''))); }
-    catch (e: any) { setError(e.message || 'خطا در دریافت گزارش'); }
-    setLoading(false);
-  }, []);
-  useEffect(() => { load(); }, []);
-
-  function step(d: number) {
-    if (!rep) return;
-    let y = rep.year, m = rep.month + d;
-    if (m > 12) { m = 1; y++; }
-    if (m < 1) { m = 12; y--; }
-    load(y, m);
-  }
-
-  return (
-    <ScrollView contentContainerStyle={{ paddingBottom: 30 }}
-      refreshControl={<RefreshControl refreshing={false} onRefresh={() => load(rep?.year, rep?.month)} colors={[C.primary]} />}>
-      <View style={[s.header, { paddingBottom: 54 }]}>
-        <Text style={s.h1}>گزارش ماهانه</Text>
-        <Text style={s.sub}>مجموع اقساط و حق عضویت هر گروه</Text>
-        <View style={s.monthRow}>
-          <TouchableOpacity style={s.monthBtn} onPress={() => step(-1)} disabled={!rep || loading}><Text style={s.monthBtnText}>›</Text></TouchableOpacity>
-          <Text style={s.monthTitle}>{rep ? `${MONTHS[rep.month - 1]} ${rep.year}` : '...'}</Text>
-          <TouchableOpacity style={s.monthBtn} onPress={() => step(1)} disabled={!rep || loading}><Text style={s.monthBtnText}>‹</Text></TouchableOpacity>
-        </View>
-      </View>
-
-      <View style={s.body}>
-        {loading && !rep ? <ActivityIndicator color={C.primary} style={{ marginTop: 40 }} /> : null}
-        {error ? <View style={[s.card, { backgroundColor: C.dangerBg }]}><Text style={s.errText}>{error}</Text></View> : null}
-        {rep ? (
-          <>
-            <View style={s.feeCard}>
-              {editing ? (
-                <>
-                  <TextInput style={[s.input, { flex: 1 }]} value={feeText} onChangeText={setFeeText}
-                    keyboardType="number-pad" placeholder="مبلغ به تومان" />
-                  <TouchableOpacity style={s.feeSave} onPress={saveFee} disabled={saving}>
-                    {saving ? <ActivityIndicator color="#fff" /> : <Text style={s.feeSaveText}>ذخیره</Text>}
-                  </TouchableOpacity>
-                  <TouchableOpacity onPress={() => setEditing(false)} style={{ padding: 8 }}><Text style={s.gLab}>انصراف</Text></TouchableOpacity>
-                </>
-              ) : (
-                <>
-                  <View style={{ flex: 1 }}>
-                    <Text style={s.gLab}>حق عضویت هر عضو</Text>
-                    <Text style={[s.gVal, { fontSize: 15, marginTop: 3, textAlign: 'right' }]}>{fmt(rep.fee / 10)} تومان</Text>
-                    <Text style={[s.gLab, { textAlign: 'right' }]}>معادل {fmt(rep.fee)} ریال</Text>
-                  </View>
-                  <TouchableOpacity style={s.feeEdit} onPress={() => { setFeeText(String(Math.round(rep.fee / 10))); setEditing(true); }}>
-                    <Text style={s.feeEditText}>✏️ ویرایش</Text>
-                  </TouchableOpacity>
-                </>
-              )}
-            </View>
-
-            <View style={s.stats}>
-              <View style={s.stat}><Text style={s.statSmall}>{fmt(rep.totals.share)}</Text><Text style={s.statL}>جمع حق عضویت</Text></View>
-              <View style={s.stat}><Text style={s.statSmall}>{fmt(rep.totals.installments)}</Text><Text style={s.statL}>اقساط</Text></View>
-              <View style={s.stat}><Text style={[s.statSmall, { color: C.dark }]}>{fmt(rep.totals.total)}</Text><Text style={s.statL}>جمع کل (ریال)</Text></View>
-            </View>
-
-            {rep.warnings.noMobileMembers > 0 || rep.warnings.conflicts.length > 0 || rep.warnings.staleLoans > 0 ? (
-              <View style={[s.card, { backgroundColor: C.warnBg, marginBottom: 12 }]}>
-                {rep.warnings.noMobileMembers > 0 ? <Text style={s.warnText}>⚠️ برای {rep.warnings.noMobileMembers} عضو شماره موبایل ثبت نشده؛ این اعضا هرکدام جداگانه حساب شده‌اند.</Text> : null}
-                {rep.warnings.conflicts.length > 0 ? <Text style={s.warnText}>⚠️ عضو(های) {rep.warnings.conflicts.join('، ')} بیش از یک شماره موبایل دارند.</Text> : null}
-                {rep.warnings.staleLoans > 0 ? <Text style={s.warnText}>ℹ️ {rep.warnings.staleLoans} وام قدیمیِ ناتمام در محاسبه نیامده است.</Text> : null}
-              </View>
-            ) : null}
-
-            {rep.groups.map(g => (
-              <View style={s.gCard} key={g.leader}>
-                <View style={s.gTop}>
-                  <Text style={s.gName} numberOfLines={1}>{g.name || `عضو ${g.leader}`}</Text>
-                  <Text style={s.gMeta}>{g.members.length} عضو{g.mobile ? '' : ' · بدون موبایل'}</Text>
-                </View>
-                <View style={s.gNums}>
-                  <View style={s.gCell}><Text style={s.gVal}>{fmt(g.share)}</Text><Text style={s.gLab}>حق عضویت</Text></View>
-                  <View style={s.gCell}><Text style={s.gVal}>{fmt(g.installments)}</Text><Text style={s.gLab}>اقساط</Text></View>
-                  <View style={s.gCell}><Text style={[s.gVal, { color: C.primary }]}>{fmt(g.total)}</Text><Text style={s.gLab}>جمع</Text></View>
-                </View>
-                {g.loans.length ? (
-                  <Text style={s.gLoans}>
-                    {g.loans.map(l => `وام ${l.no} (عضو ${l.member}): ${l.owed} قسط`).join('  ·  ')}
-                  </Text>
-                ) : null}
-              </View>
-            ))}
-
-            <TouchableOpacity style={s.primary} activeOpacity={0.85}
-              onPress={exportPdf} disabled={exporting}>
-              {exporting ? <ActivityIndicator color="#fff" /> :
-                <Text style={s.primaryText}>📄  دریافت گزارش ماهانه PDF</Text>}
-            </TouchableOpacity>
-          </>
-        ) : null}
-      </View>
-    </ScrollView>
   );
 }
 
@@ -532,29 +305,5 @@ const s = StyleSheet.create({
   deleteBtn: { height: 48, borderRadius: 14, backgroundColor: C.dangerBg, alignItems: 'center', justifyContent: 'center', marginTop: 10 },
   deleteText: { color: C.danger, fontWeight: '800', fontSize: 14 },
   footer: { fontSize: 11, color: C.muted, textAlign: 'center', marginTop: 16 },
-  tabbar: { flexDirection: 'row', backgroundColor: C.card, borderTopWidth: 1, borderTopColor: C.border },
-  tabBtn: { flex: 1, paddingVertical: 14, alignItems: 'center' },
-  tabText: { fontSize: 13, color: C.muted, fontWeight: '700' },
-  tabActive: { color: C.primary },
-  monthRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 16, backgroundColor: 'rgba(255,255,255,0.14)', borderRadius: 16, padding: 6 },
-  monthBtn: { width: 44, height: 40, alignItems: 'center', justifyContent: 'center' },
-  monthBtnText: { color: '#fff', fontSize: 26, fontWeight: '800' },
-  monthTitle: { color: '#fff', fontSize: 17, fontWeight: '800' },
-  statSmall: { fontSize: 13, fontWeight: '800', color: C.primary },
-  errText: { color: C.danger, fontSize: 13, textAlign: 'right', lineHeight: 21 },
-  warnText: { color: C.warn, fontSize: 12, textAlign: 'right', lineHeight: 20, marginBottom: 4 },
-  gCard: { backgroundColor: C.card, borderRadius: 16, padding: 14, marginBottom: 10, borderWidth: 1, borderColor: C.border },
-  gTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  gName: { flex: 1, fontSize: 15, fontWeight: '800', color: C.text, textAlign: 'right' },
-  gMeta: { fontSize: 11, color: C.muted, marginHorizontal: 8 },
-  gNums: { flexDirection: 'row', marginTop: 12, backgroundColor: C.bg, borderRadius: 12, paddingVertical: 10 },
-  gCell: { flex: 1, alignItems: 'center' },
-  gVal: { fontSize: 13, fontWeight: '800', color: C.text },
-  gLab: { fontSize: 10, color: C.muted, marginTop: 3 },
-  feeCard: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: C.card, borderRadius: 16, padding: 14, marginBottom: 12, borderWidth: 1, borderColor: C.border },
-  feeEdit: { backgroundColor: C.light, paddingHorizontal: 14, paddingVertical: 9, borderRadius: 12 },
-  feeEditText: { color: C.primary, fontWeight: '800', fontSize: 12 },
-  feeSave: { backgroundColor: C.primary, paddingHorizontal: 16, height: 46, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
-  feeSaveText: { color: '#fff', fontWeight: '800', fontSize: 13 },
-  gLoans: { fontSize: 11, color: C.muted, textAlign: 'right', marginTop: 10, lineHeight: 19 },
 });
+
