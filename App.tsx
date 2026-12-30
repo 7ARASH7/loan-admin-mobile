@@ -7,6 +7,12 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as SecureStore from 'expo-secure-store';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
+import { File, Paths } from 'expo-file-system';
+import * as XLSX from 'xlsx';
+import { parseSheets, buildReport, jalaliNow, payAll, Data } from './report';
+
+const dataFile = () => new File(Paths.document, 'loan-data.json');
+const backupFile = () => new File(Paths.document, 'loan-data.backup.json');
 
 I18nManager.allowRTL(true);
 I18nManager.forceRTL(true);
@@ -111,6 +117,13 @@ export default function App() {
       const a = r.assets[0];
       if (!/\.xlsx?$/i.test(a.name)) return Alert.alert('فرمت نامعتبر', 'فایل xls یا xlsx انتخاب کنید');
       setBusy(true);
+      // اول روی خود گوشی خوانده و ذخیره می‌شود
+      const wb = XLSX.read(await new File(a.uri).bytes(), { type: 'array' });
+      const rows = (i: number) => XLSX.utils.sheet_to_json<any[]>(wb.Sheets[wb.SheetNames[i]], { header: 1, defval: '', raw: false });
+      if (wb.SheetNames.length < 2) throw new Error('فایل باید دو شیت داشته باشد');
+      const data = parseSheets(rows(0), rows(1));
+      dataFile().write(JSON.stringify(data));
+      if (backupFile().exists) backupFile().delete();
       const fd = new FormData();
       fd.append('name', a.name);
       fd.append('file', { uri: a.uri, name: a.name, type: a.mimeType || 'application/octet-stream' } as any);
@@ -128,7 +141,7 @@ export default function App() {
       {
         text: 'حذف', style: 'destructive',
         onPress: async () => {
-          try { setBusy(true); await api('/api/file', { method: 'DELETE' }); setStatus(await api('/api/status')); }
+          try { setBusy(true); await api('/api/file', { method: 'DELETE' }); if (dataFile().exists) dataFile().delete(); if (backupFile().exists) backupFile().delete(); setStatus(await api('/api/status')); }
           catch (e: any) { Alert.alert('خطا', e.message); }
           finally { setBusy(false); }
         },
@@ -186,7 +199,7 @@ export default function App() {
         </TouchableOpacity>
       </View>
       <View style={{ flex: 1 }}>
-      {tab === 'report' ? <ReportTab api={api} /> : (
+      {tab === 'report' ? <ReportTab /> : (
       <ScrollView
         contentContainerStyle={{ paddingBottom: 30 }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} colors={[C.primary]} />}>
@@ -276,7 +289,7 @@ type RGroup = { leader: string; name: string; mobile: string; members: string[];
 type Report = {
   year: number; month: number; fee: number; groups: RGroup[];
   totals: { share: number; installments: number; total: number };
-  warnings: { noMobileMembers: number; conflicts: string[]; staleLoans: number };
+  warnings: { noMobileMembers: number; unknown: string[] };
 };
 
 const fa = (t: string | number) => String(t).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[Number(d)]);
@@ -311,7 +324,7 @@ function reportHtml(r: Report) {
 </table></body></html>`;
 }
 
-function ReportTab({ api }: { api: (path: string, opts?: any) => Promise<any> }) {
+function ReportTab() {
   const [rep, setRep] = useState<Report | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -337,11 +350,7 @@ function ReportTab({ api }: { api: (path: string, opts?: any) => Promise<any> })
     if (!rial) return Alert.alert('خطا', 'مبلغ حق عضویت را به تومان وارد کنید');
     setSaving(true);
     try {
-      await api('/api/settings', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ membershipFee: String(rial) }),
-      });
+      await SecureStore.setItemAsync('fee', String(rial));
       setEditing(false);
       await load(rep?.year, rep?.month);
     } catch (e: any) { Alert.alert('خطا', e.message || 'ذخیره نشد'); }
@@ -350,11 +359,54 @@ function ReportTab({ api }: { api: (path: string, opts?: any) => Promise<any> })
 
   const load = useCallback(async (y?: number, m?: number) => {
     setLoading(true); setError('');
-    try { setRep(await api('/api/report' + (y && m ? `?y=${y}&m=${m}` : ''))); }
+    try {
+      if (!dataFile().exists) throw new Error('فایل اکسل را یک بار از تب «فایل اکسل» انتخاب کنید.');
+      const data: Data = JSON.parse(await dataFile().text());
+      const now = jalaliNow();
+      const fee = Number(await SecureStore.getItemAsync('fee')) || 0;
+      setRep(buildReport(data, y || now.year, m || now.month, fee));
+    }
     catch (e: any) { setError(e.message || 'خطا در دریافت گزارش'); }
     setLoading(false);
   }, []);
   useEffect(() => { load(); }, []);
+
+  async function writeData(text: string) {
+    dataFile().write(text);
+    await load(rep?.year, rep?.month);
+  }
+
+  function pay() {
+    Alert.alert('ثبت پرداخت', 'برای همه وام‌های تسویه‌نشده، پرداخت با تاریخ امروز ثبت شود؟', [
+      { text: 'انصراف', style: 'cancel' },
+      {
+        text: 'ثبت', onPress: async () => {
+          try {
+            const old = await dataFile().text();
+            const r = payAll(JSON.parse(old));
+            if (!r.count) return Alert.alert('پرداخت', 'وامی برای ثبت وجود ندارد (یا امروز قبلاً ثبت شده است)');
+            backupFile().write(old);
+            await writeData(JSON.stringify(r.data));
+            Alert.alert('انجام شد ✅', `${r.count} وام با تاریخ ${r.today} ثبت شد`);
+          } catch (e: any) { Alert.alert('خطا', e.message || 'ثبت نشد'); }
+        },
+      },
+    ]);
+  }
+
+  function undo() {
+    Alert.alert('برگرداندن', 'آخرین ثبت پرداخت لغو شود؟', [
+      { text: 'انصراف', style: 'cancel' },
+      {
+        text: 'لغو پرداخت', style: 'destructive', onPress: async () => {
+          try {
+            await writeData(await backupFile().text());
+            backupFile().delete();
+          } catch (e: any) { Alert.alert('خطا', e.message || 'انجام نشد'); }
+        },
+      },
+    ]);
+  }
 
   function step(d: number) {
     if (!rep) return;
@@ -412,15 +464,23 @@ function ReportTab({ api }: { api: (path: string, opts?: any) => Promise<any> })
               <View style={s.stat}><Text style={[s.statSmall, { color: C.dark }]}>{fmt(rep.totals.total)}</Text><Text style={s.statL}>جمع کل (ریال)</Text></View>
             </View>
 
+            <TouchableOpacity style={[s.primary, { marginTop: 0, marginBottom: 12, backgroundColor: C.ok }]} activeOpacity={0.85} onPress={pay} disabled={loading}>
+              <Text style={s.primaryText}>✅  پرداخت</Text>
+            </TouchableOpacity>
+            {backupFile().exists ? (
+              <TouchableOpacity style={[s.deleteBtn, { marginTop: 0, marginBottom: 12 }]} onPress={undo} disabled={loading}>
+                <Text style={s.deleteText}>↩  لغو آخرین پرداخت</Text>
+              </TouchableOpacity>
+            ) : null}
+
             <TouchableOpacity style={[s.primary, { marginTop: 0, marginBottom: 12 }]} activeOpacity={0.85} onPress={exportPdf} disabled={pdfBusy}>
               {pdfBusy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryText}>📄  ساخت و ارسال لیست (PDF)</Text>}
             </TouchableOpacity>
 
-            {rep.warnings.noMobileMembers > 0 || rep.warnings.conflicts.length > 0 || rep.warnings.staleLoans > 0 ? (
+            {rep.warnings.noMobileMembers > 0 || rep.warnings.unknown.length > 0 ? (
               <View style={[s.card, { backgroundColor: C.warnBg, marginBottom: 12 }]}>
-                {rep.warnings.noMobileMembers > 0 ? <Text style={s.warnText}>⚠️ برای {rep.warnings.noMobileMembers} عضو شماره موبایل ثبت نشده؛ این اعضا هرکدام جداگانه حساب شده‌اند.</Text> : null}
-                {rep.warnings.conflicts.length > 0 ? <Text style={s.warnText}>⚠️ عضو(های) {rep.warnings.conflicts.join('، ')} بیش از یک شماره موبایل دارند.</Text> : null}
-                {rep.warnings.staleLoans > 0 ? <Text style={s.warnText}>ℹ️ {rep.warnings.staleLoans} وام قدیمیِ ناتمام در محاسبه نیامده است.</Text> : null}
+                {rep.warnings.noMobileMembers > 0 ? <Text style={s.warnText}>⚠️ برای {rep.warnings.noMobileMembers} عضو شماره موبایل ثبت نشده؛ هرکدام جداگانه حساب شده‌اند.</Text> : null}
+                {rep.warnings.unknown.length > 0 ? <Text style={s.warnText}>⚠️ وام عضو(های) {rep.warnings.unknown.join('، ')} حساب نشد، چون در شیت اعضا نیستند.</Text> : null}
               </View>
             ) : null}
 
