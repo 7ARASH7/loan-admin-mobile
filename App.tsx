@@ -1,23 +1,23 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  ActivityIndicator, Alert, I18nManager, RefreshControl, SafeAreaView, ScrollView,
+  ActivityIndicator, Alert, I18nManager, Modal, RefreshControl, SafeAreaView, ScrollView,
   StatusBar, StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as SecureStore from 'expo-secure-store';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
-import { File, Paths } from 'expo-file-system';
-import * as XLSX from 'xlsx';
-import { parseSheets, buildReport, jalaliNow, payAll, Data } from './report';
-
-const dataFile = () => new File(Paths.document, 'loan-data.json');
-const backupFile = () => new File(Paths.document, 'loan-data.backup.json');
 
 I18nManager.allowRTL(true);
 I18nManager.forceRTL(true);
 
-type Sheet = { name: string; rows: number; cols: number; hasPhoneColumn: boolean };
+type Sheet = { name: string; rows: number; cols: number; hasPhoneColumn: boolean; role?: string; phones?: number };
+
+function sheetBadge(x: Sheet) {
+  if (x.role === 'loans') return { text: 'برگه وام‌ها', ok: true };
+  if (x.role === 'members') return x.phones ? { text: `برگه اعضا · ${x.phones} موبایل`, ok: true } : { text: 'برگه اعضا · بدون موبایل', ok: false };
+  return { text: 'استفاده نمی‌شود', ok: null as boolean | null };
+}
 type Status = {
   hasFile: boolean; name: string | null; uploadedAt: string | null; size: number;
   sheets: Sheet[]; people: number; verifiedUsers: number;
@@ -117,13 +117,6 @@ export default function App() {
       const a = r.assets[0];
       if (!/\.xlsx?$/i.test(a.name)) return Alert.alert('فرمت نامعتبر', 'فایل xls یا xlsx انتخاب کنید');
       setBusy(true);
-      // اول روی خود گوشی خوانده و ذخیره می‌شود
-      const wb = XLSX.read(await new File(a.uri).bytes(), { type: 'array' });
-      const rows = (i: number) => XLSX.utils.sheet_to_json<any[]>(wb.Sheets[wb.SheetNames[i]], { header: 1, defval: '', raw: false });
-      if (wb.SheetNames.length < 2) throw new Error('فایل باید دو شیت داشته باشد');
-      const data = parseSheets(rows(0), rows(1));
-      dataFile().write(JSON.stringify(data));
-      if (backupFile().exists) backupFile().delete();
       const fd = new FormData();
       fd.append('name', a.name);
       fd.append('file', { uri: a.uri, name: a.name, type: a.mimeType || 'application/octet-stream' } as any);
@@ -141,7 +134,7 @@ export default function App() {
       {
         text: 'حذف', style: 'destructive',
         onPress: async () => {
-          try { setBusy(true); await api('/api/file', { method: 'DELETE' }); if (dataFile().exists) dataFile().delete(); if (backupFile().exists) backupFile().delete(); setStatus(await api('/api/status')); }
+          try { setBusy(true); await api('/api/file', { method: 'DELETE' }); setStatus(await api('/api/status')); }
           catch (e: any) { Alert.alert('خطا', e.message); }
           finally { setBusy(false); }
         },
@@ -199,7 +192,7 @@ export default function App() {
         </TouchableOpacity>
       </View>
       <View style={{ flex: 1 }}>
-      {tab === 'report' ? <ReportTab /> : (
+      {tab === 'report' ? <ReportTab api={api} /> : (
       <ScrollView
         contentContainerStyle={{ paddingBottom: 30 }}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} colors={[C.primary]} />}>
@@ -241,9 +234,9 @@ export default function App() {
                       <Text style={s.filename}>{x.name}</Text>
                       <Text style={s.muted}>{x.rows} ردیف · {x.cols} ستون</Text>
                     </View>
-                    <View style={[s.badge, { backgroundColor: x.hasPhoneColumn ? C.okBg : C.warnBg }]}>
-                      <Text style={{ fontSize: 11, color: x.hasPhoneColumn ? C.ok : C.warn, fontWeight: '700' }}>
-                        {x.hasPhoneColumn ? 'ستون شماره دارد' : 'بدون ستون شماره'}
+                    <View style={[s.badge, { backgroundColor: sheetBadge(x).ok === null ? C.bg : sheetBadge(x).ok ? C.okBg : C.warnBg }]}>
+                      <Text style={{ fontSize: 11, color: sheetBadge(x).ok === null ? C.muted : sheetBadge(x).ok ? C.ok : C.warn, fontWeight: '700' }}>
+                        {sheetBadge(x).text}
                       </Text>
                     </View>
                   </View>
@@ -285,11 +278,11 @@ const toRial = (toman: string) => Number(enDigits(toman).replace(/\D/g, '')) * 1
 const fmt = (n: number) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 
 type RLoan = { no: string; member: string; paid: number; total: number; owed: number; installment: number; due: number };
-type RGroup = { leader: string; name: string; mobile: string; members: string[]; share: number; installments: number; total: number; loans: RLoan[] };
+type RGroup = { key: string; leader: string; name: string; mobile: string; members: string[]; share: number; installments: number; total: number; loans: RLoan[] };
 type Report = {
   year: number; month: number; fee: number; groups: RGroup[];
   totals: { share: number; installments: number; total: number };
-  warnings: { noMobileMembers: number; unknown: string[] };
+  warnings: { noMobileMembers: number; conflicts: string[]; staleLoans: number };
 };
 
 const fa = (t: string | number) => String(t).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[Number(d)]);
@@ -324,7 +317,7 @@ function reportHtml(r: Report) {
 </table></body></html>`;
 }
 
-function ReportTab() {
+function ReportTab({ api }: { api: (path: string, opts?: any) => Promise<any> }) {
   const [rep, setRep] = useState<Report | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -332,6 +325,45 @@ function ReportTab() {
   const [feeText, setFeeText] = useState('');
   const [saving, setSaving] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
+  const [payOpen, setPayOpen] = useState(false);
+  const [payBusy, setPayBusy] = useState(false);
+  const [sel, setSel] = useState<Record<string, boolean>>({});
+  const payGroups = (rep?.groups || []).filter(g => g.installments > 0);
+  const selected = payGroups.filter(g => sel[g.key]);
+  const selSum = selected.reduce((a, g) => a + g.installments, 0);
+
+  function openPay() {
+    const all: Record<string, boolean> = {};
+    payGroups.forEach(g => { all[g.key] = true; }); // پیش‌فرض: همه انتخاب
+    setSel(all); setPayOpen(true);
+  }
+  function toggleAll() {
+    const every = selected.length === payGroups.length;
+    const next: Record<string, boolean> = {};
+    payGroups.forEach(g => { next[g.key] = !every; });
+    setSel(next);
+  }
+  function confirmPay() {
+    if (!rep || !selected.length) return Alert.alert('خطا', 'هیچ موردی انتخاب نشده است');
+    const y = rep.year, m = rep.month, keys = selected.map(g => g.key);
+    Alert.alert('ثبت پرداخت',
+      `پرداخت ${keys.length} نفر (گروه) به مبلغ ${fmt(selSum)} ریال برای ${MONTHS[m - 1]} ${y} ثبت شود؟\nتاریخ قسط‌ها در فایل اکسل روی سرور ذخیره می‌شود.`, [
+        { text: 'انصراف', style: 'cancel' },
+        { text: 'ثبت', onPress: async () => {
+          setPayBusy(true);
+          try {
+            const r = await api('/api/payments', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ year: y, month: m, keys }),
+            });
+            setPayOpen(false);
+            Alert.alert('انجام شد ✅', `${r.installments} قسط برای ${r.loans} وام ثبت شد.`);
+            await load(y, m);
+          } catch (e: any) { Alert.alert('خطا', e.message || 'ثبت پرداخت انجام نشد'); }
+          setPayBusy(false);
+        } },
+      ]);
+  }
 
   async function exportPdf() {
     if (!rep) return;
@@ -350,7 +382,11 @@ function ReportTab() {
     if (!rial) return Alert.alert('خطا', 'مبلغ حق عضویت را به تومان وارد کنید');
     setSaving(true);
     try {
-      await SecureStore.setItemAsync('fee', String(rial));
+      await api('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ membershipFee: String(rial) }),
+      });
       setEditing(false);
       await load(rep?.year, rep?.month);
     } catch (e: any) { Alert.alert('خطا', e.message || 'ذخیره نشد'); }
@@ -359,54 +395,11 @@ function ReportTab() {
 
   const load = useCallback(async (y?: number, m?: number) => {
     setLoading(true); setError('');
-    try {
-      if (!dataFile().exists) throw new Error('فایل اکسل را یک بار از تب «فایل اکسل» انتخاب کنید.');
-      const data: Data = JSON.parse(await dataFile().text());
-      const now = jalaliNow();
-      const fee = Number(await SecureStore.getItemAsync('fee')) || 0;
-      setRep(buildReport(data, y || now.year, m || now.month, fee));
-    }
+    try { setRep(await api('/api/report' + (y && m ? `?y=${y}&m=${m}` : ''))); }
     catch (e: any) { setError(e.message || 'خطا در دریافت گزارش'); }
     setLoading(false);
   }, []);
   useEffect(() => { load(); }, []);
-
-  async function writeData(text: string) {
-    dataFile().write(text);
-    await load(rep?.year, rep?.month);
-  }
-
-  function pay() {
-    Alert.alert('ثبت پرداخت', 'برای همه وام‌های تسویه‌نشده، پرداخت با تاریخ امروز ثبت شود؟', [
-      { text: 'انصراف', style: 'cancel' },
-      {
-        text: 'ثبت', onPress: async () => {
-          try {
-            const old = await dataFile().text();
-            const r = payAll(JSON.parse(old));
-            if (!r.count) return Alert.alert('پرداخت', 'وامی برای ثبت وجود ندارد (یا امروز قبلاً ثبت شده است)');
-            backupFile().write(old);
-            await writeData(JSON.stringify(r.data));
-            Alert.alert('انجام شد ✅', `${r.count} وام با تاریخ ${r.today} ثبت شد`);
-          } catch (e: any) { Alert.alert('خطا', e.message || 'ثبت نشد'); }
-        },
-      },
-    ]);
-  }
-
-  function undo() {
-    Alert.alert('برگرداندن', 'آخرین ثبت پرداخت لغو شود؟', [
-      { text: 'انصراف', style: 'cancel' },
-      {
-        text: 'لغو پرداخت', style: 'destructive', onPress: async () => {
-          try {
-            await writeData(await backupFile().text());
-            backupFile().delete();
-          } catch (e: any) { Alert.alert('خطا', e.message || 'انجام نشد'); }
-        },
-      },
-    ]);
-  }
 
   function step(d: number) {
     if (!rep) return;
@@ -417,6 +410,7 @@ function ReportTab() {
   }
 
   return (
+    <>
     <ScrollView contentContainerStyle={{ paddingBottom: 30 }}
       refreshControl={<RefreshControl refreshing={false} onRefresh={() => load(rep?.year, rep?.month)} colors={[C.primary]} />}>
       <View style={[s.header, { paddingBottom: 54 }]}>
@@ -464,23 +458,21 @@ function ReportTab() {
               <View style={s.stat}><Text style={[s.statSmall, { color: C.dark }]}>{fmt(rep.totals.total)}</Text><Text style={s.statL}>جمع کل (ریال)</Text></View>
             </View>
 
-            <TouchableOpacity style={[s.primary, { marginTop: 0, marginBottom: 12, backgroundColor: C.ok }]} activeOpacity={0.85} onPress={pay} disabled={loading}>
-              <Text style={s.primaryText}>✅  پرداخت</Text>
-            </TouchableOpacity>
-            {backupFile().exists ? (
-              <TouchableOpacity style={[s.deleteBtn, { marginTop: 0, marginBottom: 12 }]} onPress={undo} disabled={loading}>
-                <Text style={s.deleteText}>↩  لغو آخرین پرداخت</Text>
-              </TouchableOpacity>
-            ) : null}
-
             <TouchableOpacity style={[s.primary, { marginTop: 0, marginBottom: 12 }]} activeOpacity={0.85} onPress={exportPdf} disabled={pdfBusy}>
               {pdfBusy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryText}>📄  ساخت و ارسال لیست (PDF)</Text>}
             </TouchableOpacity>
 
-            {rep.warnings.noMobileMembers > 0 || rep.warnings.unknown.length > 0 ? (
+            {payGroups.length > 0 ? (
+              <TouchableOpacity style={[s.primary, { marginTop: 0, marginBottom: 12, backgroundColor: C.dark }]} activeOpacity={0.85} onPress={openPay}>
+                <Text style={s.primaryText}>💳  ثبت پرداخت ({payGroups.length} نفر)</Text>
+              </TouchableOpacity>
+            ) : null}
+
+            {rep.warnings.noMobileMembers > 0 || rep.warnings.conflicts.length > 0 || rep.warnings.staleLoans > 0 ? (
               <View style={[s.card, { backgroundColor: C.warnBg, marginBottom: 12 }]}>
-                {rep.warnings.noMobileMembers > 0 ? <Text style={s.warnText}>⚠️ برای {rep.warnings.noMobileMembers} عضو شماره موبایل ثبت نشده؛ هرکدام جداگانه حساب شده‌اند.</Text> : null}
-                {rep.warnings.unknown.length > 0 ? <Text style={s.warnText}>⚠️ وام عضو(های) {rep.warnings.unknown.join('، ')} حساب نشد، چون در شیت اعضا نیستند.</Text> : null}
+                {rep.warnings.noMobileMembers > 0 ? <Text style={s.warnText}>⚠️ برای {rep.warnings.noMobileMembers} عضو شماره موبایل ثبت نشده؛ این اعضا هرکدام جداگانه حساب شده‌اند.</Text> : null}
+                {rep.warnings.conflicts.length > 0 ? <Text style={s.warnText}>⚠️ عضو(های) {rep.warnings.conflicts.join('، ')} بیش از یک شماره موبایل دارند.</Text> : null}
+                {rep.warnings.staleLoans > 0 ? <Text style={s.warnText}>ℹ️ {rep.warnings.staleLoans} وام قدیمیِ ناتمام در محاسبه نیامده است.</Text> : null}
               </View>
             ) : null}
 
@@ -507,6 +499,46 @@ function ReportTab() {
         ) : null}
       </View>
     </ScrollView>
+
+    <Modal visible={payOpen} animationType="slide" onRequestClose={() => setPayOpen(false)}>
+      <SafeAreaView style={s.safe}>
+        <StatusBar backgroundColor={C.primary} barStyle="light-content" />
+        <View style={s.payHead}>
+          <Text style={s.h1}>ثبت پرداخت {rep ? `${MONTHS[rep.month - 1]} ${rep.year}` : ''}</Text>
+          <Text style={s.sub}>تیک کسانی که پرداخت نکرده‌اند را بردارید</Text>
+        </View>
+        <View style={s.payBar}>
+          <TouchableOpacity onPress={toggleAll} style={s.payAll}>
+            <Text style={s.payAllText}>{selected.length === payGroups.length ? 'برداشتن همه' : 'انتخاب همه'}</Text>
+          </TouchableOpacity>
+          <Text style={s.payCount}>{selected.length} از {payGroups.length} نفر · {fmt(selSum)} ریال</Text>
+        </View>
+        <ScrollView contentContainerStyle={{ padding: 14, paddingBottom: 24 }}>
+          {payGroups.map(g => (
+            <TouchableOpacity key={g.key} style={[s.payRow, sel[g.key] && s.payRowOn]} activeOpacity={0.8}
+              onPress={() => setSel(v => ({ ...v, [g.key]: !v[g.key] }))}>
+              <View style={[s.checkBox, sel[g.key] && s.checkBoxOn]}>
+                {sel[g.key] ? <Text style={s.checkMark}>✓</Text> : null}
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={s.gName} numberOfLines={1}>{g.name || `عضو ${g.leader}`}</Text>
+                <Text style={s.gMeta}>{g.members.length} عضو · {g.loans.filter(l => l.owed > 0).length} وام</Text>
+              </View>
+              <Text style={s.payAmount}>{fmt(g.installments)}</Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
+        <View style={s.payFooter}>
+          <TouchableOpacity style={[s.primary, { marginTop: 0 }]} onPress={confirmPay} disabled={payBusy || !selected.length} activeOpacity={0.85}>
+            {payBusy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryText}>ثبت پرداخت {selected.length} نفر</Text>}
+          </TouchableOpacity>
+          <TouchableOpacity style={s.deleteBtn} onPress={() => setPayOpen(false)} disabled={payBusy}>
+            <Text style={s.deleteText}>انصراف</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    </Modal>
+    </>
   );
 }
 
@@ -576,7 +608,6 @@ const s = StyleSheet.create({
   monthBtnText: { color: '#fff', fontSize: 26, fontWeight: '800' },
   monthTitle: { color: '#fff', fontSize: 17, fontWeight: '800' },
   statSmall: { fontSize: 13, fontWeight: '800', color: C.primary },
-  errText: { color: C.danger, fontSize: 13, textAlign: 'right', lineHeight: 21 },
   warnText: { color: C.warn, fontSize: 12, textAlign: 'right', lineHeight: 20, marginBottom: 4 },
   gCard: { backgroundColor: C.card, borderRadius: 16, padding: 14, marginBottom: 10, borderWidth: 1, borderColor: C.border },
   gTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
@@ -591,5 +622,17 @@ const s = StyleSheet.create({
   feeEditText: { color: C.primary, fontWeight: '800', fontSize: 12 },
   feeSave: { backgroundColor: C.primary, paddingHorizontal: 16, height: 46, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
   feeSaveText: { color: '#fff', fontWeight: '800', fontSize: 13 },
+  payHead: { backgroundColor: C.primary, paddingHorizontal: 20, paddingTop: 20, paddingBottom: 18 },
+  payBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingVertical: 12, backgroundColor: C.card, borderBottomWidth: 1, borderBottomColor: C.border },
+  payAll: { backgroundColor: C.light, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 12 },
+  payAllText: { color: C.primary, fontWeight: '800', fontSize: 12 },
+  payCount: { fontSize: 12, color: C.muted, fontWeight: '700' },
+  payRow: { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: C.card, borderRadius: 14, padding: 14, marginBottom: 8, borderWidth: 1, borderColor: C.border },
+  payRowOn: { borderColor: C.primary, backgroundColor: '#F4FAF9' },
+  checkBox: { width: 26, height: 26, borderRadius: 8, borderWidth: 2, borderColor: '#B9CBC9', alignItems: 'center', justifyContent: 'center', backgroundColor: '#fff' },
+  checkBoxOn: { backgroundColor: C.primary, borderColor: C.primary },
+  checkMark: { color: '#fff', fontWeight: '900', fontSize: 15 },
+  payAmount: { fontSize: 13, fontWeight: '800', color: C.text },
+  payFooter: { padding: 14, backgroundColor: C.card, borderTopWidth: 1, borderTopColor: C.border },
   gLoans: { fontSize: 11, color: C.muted, textAlign: 'right', marginTop: 10, lineHeight: 19 },
 });
